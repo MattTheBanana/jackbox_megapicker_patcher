@@ -27,6 +27,8 @@ pub enum Error {
     InstallationMatch,
     #[error("could not regex match the launch behaviour")]
     LaunchMatch,
+    #[error("could not find the expected main-window ready-to-show handler")]
+    WindowShowMatch,
 }
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;

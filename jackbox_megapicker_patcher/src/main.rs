@@ -16,6 +16,8 @@ static INSTALLED_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)\[(\w+)\.steamI
 // Megapicker 44.4 moved the `-launchTo …` suffix out of the template literal and into a helper
 // taking the game's `launchInfo`, so both shapes are accepted.
 static LAUNCH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?ms)(?P<url>\w+)\s*?=\s*?`steam://run/\$\{(?P<game>\w+)\.data\.steamId}(?:// -launchTo \$\{(?P<target>\w+)\} -jbg\.config isBundle=false|\$\{\w+\((?P<info>\w+)\)})`;.*?(?P<tail>if\s*?\(await\s*?(?P<electron>\w+)\.).+?!(?P<user>\w+)\.user.+?;").unwrap());
+static WINDOW_READY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)(?P<window>\w+)\.once\(\s*["']ready-to-show["']\s*,\s*\(\s*\)\s*=>\s*\{\s*(?P<guard>\w+)\s*==\s*null\s*\|\|\s*(?P<show>\w+)\.show\(\)\s*\}\s*\)"#).unwrap());
+static WINDOW_READY_MAX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)(?P<window>\w+)\.once\(\s*["']ready-to-show["']\s*,\s*\(\s*\)\s*=>\s*\{\s*(?P<guard>\w+)\s*==\s*null\s*\|\|\s*\(\s*(?P<maximize>\w+)\.maximize\(\)\s*,\s*(?P<show>\w+)\.show\(\)\s*\)\s*\}\s*\)"#).unwrap());
 
 /// Patches the [Jackbox Megapicker](https://store.steampowered.com/app/2828500/The_Jackbox_Megapicker/) to support launching games installed in different directories, includes an ASAR integrity check bypass.
 #[derive(Parser)]
@@ -113,6 +115,9 @@ fn debug_crash_handler() -> &'static str {
 /// elsewhere). Games whose `launchInfo` carries no path get "", and are launched without the flag.
 const LAUNCH_TO_HELPER: &str = r#"function __jbmpLaunchTo(info){var p=info&&info.path?info.path:"";if(!p)return"";return process.platform==="win32"?p.replaceAll("/","\\\\"):p.replaceAll("/","%2F");}"#;
 
+/// Convert the URI-escaped path back to a normal Windows path for direct process argv.
+const DIRECT_LAUNCH_TO_HELPER: &str = r#"function __jbmpDirectLaunchTo(p,isWindows){if(!p)return"";return isWindows?p.replaceAll("\\\\","\\"):p;}"#;
+
 /// Prelude that maps steam id to its path.
 fn build_injected_prelude(opts: &PatchOptions) -> Result<String> {
     let mut path_map = BTreeMap::new();
@@ -143,7 +148,7 @@ fn build_injected_prelude(opts: &PatchOptions) -> Result<String> {
              var e=Object.prototype.hasOwnProperty.call(__jbmpGameArgs,k)?__jbmpGameArgs[k]:[];\
              return __jbmpGlobalArgs.concat(e);\
          }}\
-         {LAUNCH_TO_HELPER}\n"
+         {LAUNCH_TO_HELPER}{DIRECT_LAUNCH_TO_HELPER}\n"
     ))
 }
 
@@ -171,6 +176,34 @@ fn get_capture_str<'a>(caps: &'a Captures<'_>, i: usize) -> &'a str {
 /// Returns the named capture group as a string slice.
 fn get_capture_name<'a>(caps: &'a Captures<'_>, name: &str) -> &'a str {
     caps.name(name).map(|x| x.as_str()).unwrap_or_default()
+}
+
+/// Patch Megapicker's primary BrowserWindow so each launch opens maximized.
+fn patch_window_ready_to_show(main: &mut String) -> Result<()> {
+    // Accept an already-patched handler, but reject changed or ambiguous shapes.
+    if WINDOW_READY_MAX_RE.find_iter(main).count() == 1 && WINDOW_READY_RE.find_iter(main).count() == 0 {
+        return Ok(());
+    }
+    if WINDOW_READY_RE.find_iter(main).count() != 1 {
+        return Err(Error::WindowShowMatch);
+    }
+
+    let captures = WINDOW_READY_RE.captures(main).ok_or(Error::WindowShowMatch)?;
+    let window = get_capture_name(&captures, "window").to_string();
+    let guard = get_capture_name(&captures, "guard");
+    let show = get_capture_name(&captures, "show");
+    if window != guard || window != show {
+        return Err(Error::WindowShowMatch);
+    }
+
+    let range = captures.get(0).ok_or(Error::WindowShowMatch)?.range();
+    let replacement = format!(
+        r#"{window}.once("ready-to-show",()=>{{{window}==null||({window}.maximize(),{window}.show())}})"#
+    );
+    drop(captures);
+    main.replace_range(range, &replacement);
+    debug!("Patched Megapicker window to open maximized");
+    Ok(())
 }
 
 /// Patches the `main.js` file to allow the launching of custom game directories and launch options.
@@ -235,6 +268,8 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         const gameDir = __jbmpResolveGameDir({game_var}.data.steamId);
         const __jbmpExtraArgs = __jbmpLaunchArgs({game_var}.data.steamId);
         const launchTo = {launch_to};
+        // The Steam URI path is escaped with doubled Windows separators; child-process argv needs singles.
+        const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === "win32");
         try {{
             const findExe = (dir) => {{
                 let list;
@@ -253,7 +288,7 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         }} catch (err) {{ }}
         // If we found an exe path, spawn it directly with arguments so Windows runs the app
         if (exePath && {node_fs}.existsSync(exePath)) {{
-            const args = (launchTo ? ["-launchTo", launchTo] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs);
+            const args = (launchTo ? ["-launchTo", launchToArg] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs);
 
             const exePathResolved = {node_path}.resolve(exePath);
             const child = {child_process}.execFile(exePathResolved, args, {{ detached: true, stdio: "ignore", cwd: {node_path}.resolve(gameDir) }});
@@ -264,6 +299,9 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         }}
     "#));
     debug!("Patched launch behaviour");
+
+    // Maximize the main window once Electron has finished creating it.
+    patch_window_ready_to_show(main)?;
 
     Ok(())
 }
@@ -505,6 +543,18 @@ mod tests {
         }
     }
 
+    fn with_window_handler(source: &str) -> String {
+        let mut output = source.to_string();
+        output.push_str(r#"
+let vn = null;
+function createWindow() {
+    vn = new BrowserWindow();
+    vn.once("ready-to-show",()=>{vn==null||vn.show()});
+}
+"#);
+        output
+    }
+
     /// A minimal stand-in for the megapicker's bundled `main.js` that exercises
     /// every regex the patcher relies on.
     const SAMPLE: &str = r#""use strict";
@@ -562,8 +612,16 @@ async function launch(game, info, electron, user) {
 "#;
 
     #[test]
+    fn patches_window_ready_handler_to_maximize() {
+        let mut source = r#"vn.once("ready-to-show",()=>{vn==null||vn.show()})"#.to_string();
+        super::patch_window_ready_to_show(&mut source).expect("window patch should succeed");
+        assert_eq!(source, r#"vn.once("ready-to-show",()=>{vn==null||(vn.maximize(),vn.show())})"#);
+        super::patch_window_ready_to_show(&mut source).expect("already-patched handler should be accepted");
+    }
+
+    #[test]
     fn patches_all_sites_and_injects_resolver() {
-        let mut main = SAMPLE.to_string();
+        let mut main = with_window_handler(SAMPLE);
         patch_main_js(&mut main, &opts_with_launch_args()).expect("patch should succeed");
 
         // Resolver injected right after the "use strict" directive (which must
@@ -582,6 +640,8 @@ async function launch(game, info, electron, user) {
 
         // Launch args are resolved once and appended to both launch paths.
         assert!(main.contains("const __jbmpExtraArgs = __jbmpLaunchArgs(game.data.steamId);"));
+        assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
+        assert!(main.contains(r#"vn.once("ready-to-show",()=>{vn==null||(vn.maximize(),vn.show())})"#));
         assert!(main.contains(r#"(launchTo ? ["-launchTo", launchTo] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs)"#));
 
         // The pre-44.4 shape hands the already-munged path variable straight through.
@@ -598,11 +658,12 @@ async function launch(game, info, electron, user) {
 
     #[test]
     fn patches_the_44_4_launch_shape() {
-        let mut main = SAMPLE_44.to_string();
+        let mut main = with_window_handler(SAMPLE_44);
         patch_main_js(&mut main, &opts_with_launch_args()).expect("patch should succeed");
 
-        // The `-launchTo` path now comes from the game's launchInfo object.
+        // The `-launchTo` path now comes from launchInfo and is normalized for direct Windows argv.
         assert!(main.contains("const launchTo = __jbmpLaunchTo(info);"));
+        assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
         assert!(main.contains("const gameDir = __jbmpResolveGameDir(game.data.steamId);"));
 
         // The steam:// fallback is rebuilt into its own binding: 44.4 declares the
@@ -623,7 +684,7 @@ async function launch(game, info, electron, user) {
             return;
         }
 
-        let mut main = SAMPLE_44.to_string();
+        let mut main = with_window_handler(SAMPLE_44);
         patch_main_js(&mut main, &PatchOptions::default()).expect("patch should succeed");
 
         let path = std::env::temp_dir().join(format!("jbmp_launchto_{}.js", std::process::id()));
@@ -633,10 +694,12 @@ async function launch(game, info, electron, user) {
             .arg("-e")
             .arg(
                 "var src=require('fs').readFileSync(process.argv[1], 'utf8');\
-                 eval(src + ';globalThis.__T=__jbmpLaunchTo;');\
-                 var T=globalThis.__T, sep=process.platform===\"win32\"?\"\\\\\\\\\":\"%2F\";\
+                 eval(src + ';globalThis.__T=__jbmpLaunchTo;globalThis.__D=__jbmpDirectLaunchTo;');\
+                 var T=globalThis.__T, D=globalThis.__D, sep=process.platform===\"win32\"?\"\\\\\\\\\":\"%2F\";\
+                 var bs=String.fromCharCode(92), two=bs+bs, escaped='games'+two+'Pack'+two+'Game.swf';\
                  process.stdout.write(JSON.stringify([\
-                     T({path:'games/Quiplash3/Quiplash3.swf'}), T({}), T(null), sep]));",
+                     T({path:'games/Quiplash3/Quiplash3.swf'}), T({}), T(null), sep,\
+                     String(D(escaped,true)==='games'+bs+'Pack'+bs+'Game.swf'), String(D(escaped,false)===escaped)]));",
             )
             .arg(&path)
             .output()
@@ -654,11 +717,13 @@ async function launch(game, info, electron, user) {
         assert_eq!(out[0], format!("games{sep}Quiplash3{sep}Quiplash3.swf"));
         assert_eq!(out[1], ""); // no path -> no -launchTo
         assert_eq!(out[2], ""); // no launchInfo at all
+        assert_eq!(out[4], "true"); // direct Windows argv gets single separators
+        assert_eq!(out[5], "true"); // non-Windows value is untouched
     }
 
     #[test]
     fn empty_options_still_patches() {
-        let mut main = SAMPLE.to_string();
+        let mut main = with_window_handler(SAMPLE);
         patch_main_js(&mut main, &PatchOptions::default()).expect("patch should succeed");
         assert!(main.contains("var __jbmpGamePaths={};"));
         assert!(main.contains("var __jbmpGlobalArgs=[];"));
@@ -686,7 +751,7 @@ async function launch(game, info, electron, user) {
             return;
         }
 
-        let mut main = SAMPLE.to_string();
+        let mut main = with_window_handler(SAMPLE);
         patch_main_js(&mut main, &opts_with_launch_args()).expect("patch should succeed");
 
         let path = std::env::temp_dir().join(format!("jbmp_patched_{}.js", std::process::id()));
