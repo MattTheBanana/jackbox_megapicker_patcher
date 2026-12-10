@@ -673,7 +673,7 @@ async function launch(game, info, electron, user) {
         assert!(main.contains("openExternal(steamUrl)"));
 
         // Games whose launchInfo has no path are launched without the flag.
-        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchToArg] : [])"#));
+        assert!(main.contains(r#"launchTo ? ["-launchTo", launchToArg, "-jbg.config", "isBundle=false"] : []"#));
     }
 
     /// `__jbmpLaunchTo` must reproduce the megapicker's own path munging and
