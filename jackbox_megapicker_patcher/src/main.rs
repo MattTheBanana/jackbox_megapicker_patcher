@@ -699,7 +699,7 @@ async function launch(game, info, electron, user) {
                  var bs=String.fromCharCode(92), two=bs+bs, escaped='games'+two+'Pack'+two+'Game.swf';\
                  process.stdout.write(JSON.stringify([\
                      T({path:'games/Quiplash3/Quiplash3.swf'}), T({}), T(null), sep,\
-                     D(escaped,true)==='games'+bs+'Pack'+bs+'Game.swf', D(escaped,false)===escaped]));",
+                     String(D(escaped,true)==='games'+bs+'Pack'+bs+'Game.swf'), String(D(escaped,false)===escaped)]));",
             )
             .arg(&path)
             .output()
