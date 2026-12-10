@@ -115,6 +115,9 @@ fn debug_crash_handler() -> &'static str {
 /// elsewhere). Games whose `launchInfo` carries no path get "", and are launched without the flag.
 const LAUNCH_TO_HELPER: &str = r#"function __jbmpLaunchTo(info){var p=info&&info.path?info.path:"";if(!p)return"";return process.platform==="win32"?p.replaceAll("/","\\\\"):p.replaceAll("/","%2F");}"#;
 
+/// Convert the URI-escaped path back to a normal Windows path for direct process argv.
+const DIRECT_LAUNCH_TO_HELPER: &str = r#"function __jbmpDirectLaunchTo(p,isWindows){if(!p)return"";return isWindows?p.replaceAll("\\\\","\\"):p;}"#;
+
 /// Prelude that maps steam id to its path.
 fn build_injected_prelude(opts: &PatchOptions) -> Result<String> {
     let mut path_map = BTreeMap::new();
@@ -145,7 +148,7 @@ fn build_injected_prelude(opts: &PatchOptions) -> Result<String> {
              var e=Object.prototype.hasOwnProperty.call(__jbmpGameArgs,k)?__jbmpGameArgs[k]:[];\
              return __jbmpGlobalArgs.concat(e);\
          }}\
-         {LAUNCH_TO_HELPER}\n"
+         {LAUNCH_TO_HELPER}{DIRECT_LAUNCH_TO_HELPER}\n"
     ))
 }
 
@@ -265,6 +268,8 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         const gameDir = __jbmpResolveGameDir({game_var}.data.steamId);
         const __jbmpExtraArgs = __jbmpLaunchArgs({game_var}.data.steamId);
         const launchTo = {launch_to};
+        // The Steam URI path is escaped with doubled Windows separators; child-process argv needs singles.
+        const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === "win32");
         try {{
             const findExe = (dir) => {{
                 let list;
@@ -283,7 +288,7 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         }} catch (err) {{ }}
         // If we found an exe path, spawn it directly with arguments so Windows runs the app
         if (exePath && {node_fs}.existsSync(exePath)) {{
-            const args = (launchTo ? ["-launchTo", launchTo] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs);
+            const args = (launchTo ? ["-launchTo", launchToArg] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs);
 
             const exePathResolved = {node_path}.resolve(exePath);
             const child = {child_process}.execFile(exePathResolved, args, {{ detached: true, stdio: "ignore", cwd: {node_path}.resolve(gameDir) }});
@@ -635,6 +640,7 @@ async function launch(game, info, electron, user) {
 
         // Launch args are resolved once and appended to both launch paths.
         assert!(main.contains("const __jbmpExtraArgs = __jbmpLaunchArgs(game.data.steamId);"));
+        assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
         assert!(main.contains(r#"vn.once("ready-to-show",()=>{vn==null||(vn.maximize(),vn.show())})"#));
         assert!(main.contains(r#"(launchTo ? ["-launchTo", launchTo] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs)"#));
 
@@ -655,8 +661,9 @@ async function launch(game, info, electron, user) {
         let mut main = with_window_handler(SAMPLE_44);
         patch_main_js(&mut main, &opts_with_launch_args()).expect("patch should succeed");
 
-        // The `-launchTo` path now comes from the game's launchInfo object.
+        // The `-launchTo` path now comes from launchInfo and is normalized for direct Windows argv.
         assert!(main.contains("const launchTo = __jbmpLaunchTo(info);"));
+        assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
         assert!(main.contains("const gameDir = __jbmpResolveGameDir(game.data.steamId);"));
 
         // The steam:// fallback is rebuilt into its own binding: 44.4 declares the
@@ -687,10 +694,12 @@ async function launch(game, info, electron, user) {
             .arg("-e")
             .arg(
                 "var src=require('fs').readFileSync(process.argv[1], 'utf8');\
-                 eval(src + ';globalThis.__T=__jbmpLaunchTo;');\
-                 var T=globalThis.__T, sep=process.platform===\"win32\"?\"\\\\\\\\\":\"%2F\";\
+                 eval(src + ';globalThis.__T=__jbmpLaunchTo;globalThis.__D=__jbmpDirectLaunchTo;');\
+                 var T=globalThis.__T, D=globalThis.__D, sep=process.platform===\"win32\"?\"\\\\\\\\\":\"%2F\";\
+                 var bs=String.fromCharCode(92), two=bs+bs, escaped='games'+two+'Pack'+two+'Game.swf';\
                  process.stdout.write(JSON.stringify([\
-                     T({path:'games/Quiplash3/Quiplash3.swf'}), T({}), T(null), sep]));",
+                     T({path:'games/Quiplash3/Quiplash3.swf'}), T({}), T(null), sep,\
+                     D(escaped,true)==='games'+bs+'Pack'+bs+'Game.swf', D(escaped,false)===escaped]));",
             )
             .arg(&path)
             .output()
@@ -708,6 +717,8 @@ async function launch(game, info, electron, user) {
         assert_eq!(out[0], format!("games{sep}Quiplash3{sep}Quiplash3.swf"));
         assert_eq!(out[1], ""); // no path -> no -launchTo
         assert_eq!(out[2], ""); // no launchInfo at all
+        assert_eq!(out[4], "true"); // direct Windows argv gets single separators
+        assert_eq!(out[5], "true"); // non-Windows value is untouched
     }
 
     #[test]
