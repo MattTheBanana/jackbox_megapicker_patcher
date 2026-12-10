@@ -638,11 +638,11 @@ async function launch(game, info, electron, user) {
         assert!(main.contains("existsSync(__jbmpResolveGameDir(game.steamId))"));
         assert!(main.contains("const gameDir = __jbmpResolveGameDir(game.data.steamId);"));
 
-        // Launch args are resolved once and appended to both launch paths.
+        // Launch args and the normalized -launchTo value are resolved for direct launches.
         assert!(main.contains("const __jbmpExtraArgs = __jbmpLaunchArgs(game.data.steamId);"));
         assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
         assert!(main.contains(r#"vn.once("ready-to-show",()=>{vn==null||(vn.maximize(),vn.show())})"#));
-        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchTo] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs)"#));
+        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchToArg] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs)"#));
 
         // The pre-44.4 shape hands the already-munged path variable straight through.
         assert!(main.contains("const launchTo = target;"));
@@ -672,7 +672,7 @@ async function launch(game, info, electron, user) {
         assert!(main.contains("openExternal(steamUrl)"));
 
         // Games whose launchInfo has no path are launched without the flag.
-        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchTo] : [])"#));
+        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchToArg] : [])"#));
     }
 
     /// `__jbmpLaunchTo` must reproduce the megapicker's own path munging and
