@@ -288,13 +288,13 @@ fn patch_main_js(main: &mut String, opts: &PatchOptions) -> Result<()> {
         }} catch (err) {{ }}
         // If we found an exe path, spawn it directly with arguments so Windows runs the app
         if (exePath && {node_fs}.existsSync(exePath)) {{
-            const args = (launchTo ? ["-launchTo", launchToArg] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs);
+            const args = ["-jbg.fromMegapicker"].concat(launchTo ? ["-launchTo", launchToArg, "-jbg.config", "isBundle=false"] : [], __jbmpExtraArgs);
 
             const exePathResolved = {node_path}.resolve(exePath);
             const child = {child_process}.execFile(exePathResolved, args, {{ detached: true, stdio: "ignore", cwd: {node_path}.resolve(gameDir) }});
         }} else {{
             // No exe found; launch via Steam so it handles the app (overlay, cloud, etc.)
-            const steamUrl = `steam://run/${{{game_var}.data.steamId}}` + (launchTo ? `// -launchTo ${{launchTo}} -jbg.config isBundle=false` : "") + (__jbmpExtraArgs.length ? " " + __jbmpExtraArgs.join(" ") : "");
+            const steamUrl = {url_var} + (__jbmpExtraArgs.length ? " " + __jbmpExtraArgs.join(" ") : "");
             await {electron_var}.shell.openExternal(steamUrl);
         }}
     "#));
@@ -642,7 +642,8 @@ async function launch(game, info, electron, user) {
         assert!(main.contains("const __jbmpExtraArgs = __jbmpLaunchArgs(game.data.steamId);"));
         assert!(main.contains("const launchToArg = __jbmpDirectLaunchTo(launchTo, process.platform === \"win32\");"));
         assert!(main.contains(r#"vn.once("ready-to-show",()=>{vn==null||(vn.maximize(),vn.show())})"#));
-        assert!(main.contains(r#"(launchTo ? ["-launchTo", launchToArg] : []).concat(["-jbg.config", "isBundle=false"], __jbmpExtraArgs)"#));
+        assert!(main.contains(r#"["-jbg.fromMegapicker"].concat(launchTo ? ["-launchTo", launchToArg, "-jbg.config", "isBundle=false"] : [], __jbmpExtraArgs)"#));
+        assert!(main.contains("const steamUrl = url + (__jbmpExtraArgs.length ?"));
 
         // The pre-44.4 shape hands the already-munged path variable straight through.
         assert!(main.contains("const launchTo = target;"));
@@ -668,7 +669,7 @@ async function launch(game, info, electron, user) {
 
         // The steam:// fallback is rebuilt into its own binding: 44.4 declares the
         // original url with `const`, so assigning back to it would throw.
-        assert!(main.contains("const steamUrl = `steam://run/${game.data.steamId}`"));
+        assert!(main.contains("const steamUrl = url + (__jbmpExtraArgs.length ?"));
         assert!(main.contains("openExternal(steamUrl)"));
 
         // Games whose launchInfo has no path are launched without the flag.
